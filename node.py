@@ -16,9 +16,11 @@ lock=threading.Lock()
 vc = {NODE_ID: 0}
 seen = {}
 pending = []
+store = {}
+write_counts = {}
 
-def send_message(peer, message):
-    url = f"http://{peer}/receive"
+def send_message(peer, message, path="/receive"):
+    url = f"http://{peer}{path}"
     data = json.dumps(message).encode()
 
     while True:
@@ -59,6 +61,31 @@ def process_pending():
         else:
             break
 
+def older(v1, v2):
+    less=False
+    for node in set(v1) | set(v2):
+        a=v1.get(node, 0)
+        b= v2.get(node, 0)
+
+        if a>b:
+            return False
+        if a<b:
+            less=True
+    return less
+
+def save(key, version):
+    versions = store.get(key, [])
+    for v in versions:
+        if older(version["vc"], v["vc"]) or version["vc"] == v["vc"]:
+            return
+
+    new=[]
+    for v in versions:
+        if not older(v["vc"], version["vc"]):
+            new.append(v)
+    new.append(version)
+    store[key] = new
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -77,6 +104,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/log":
             with lock:
                 return self.reply(200, {"messages": messages})
+
+        if self.path.startswith("/kv/"):
+            key = self.path[4:]
+            with lock:
+                return self.reply(200, {"versions": store.get(key, [])})
         self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
 
 
@@ -115,10 +147,41 @@ class Handler(BaseHTTPRequestHandler):
                     received_ids.add(body["id"])
                     pending.append(body)
                     process_pending()
-
             return self.reply(200, {"status": "ok"})
+        
+        if self.path == "/replicate":
+            with lock:
+                save(body["key"], body["version"])
+            return self.reply(200, {"status": "ok"})
+        
+        self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            key = self.path[4:]
+            body = self.body()
+
+            with lock:
+                context = body["context"].copy()
+                count = max(write_counts.get(key, 0), context.get(NODE_ID, 0)) + 1
+                write_counts[key] = count
+                context[NODE_ID] = count
+
+                version = {
+                    "value": body["value"],
+                    "vc": context
+                }
+                save(key, version)
+
+            data = {"key": key, "version": version}
+            for peer in PEERS:
+                threading.Thread(
+                    target=send_message,
+                    args=(peer, data, "/replicate"),
+                    daemon=True
+                ).start()
+
+            return self.reply(200, {"status": "ok"})
         self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
 
     def log_message(self, *args):
