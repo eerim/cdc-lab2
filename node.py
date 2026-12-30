@@ -6,6 +6,7 @@ import time
 import uuid
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from queue import Queue
 
 NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
 PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
@@ -18,6 +19,13 @@ seen = {}
 pending = []
 store = {}
 write_counts = {}
+balance = 1000
+snapshots = {}
+channels = {}
+queues = {}
+
+for peer in PEERS:
+    queues[peer] = Queue()
 
 def send_message(peer, message, path="/receive"):
     url = f"http://{peer}{path}"
@@ -33,6 +41,11 @@ def send_message(peer, message, path="/receive"):
                 return
         except OSError:
             time.sleep(0.5)
+
+def worker(peer):
+    while True:
+        data, path = queues[peer].get()
+        send_message(peer, data, path)
 
 def can_deliver(message):
     for node, count in message["seen"].items():
@@ -86,6 +99,25 @@ def save(key, version):
     new.append(version)
     store[key] = new
 
+
+def snapshot(sid):
+    snapshots[sid] = {
+        "done": False,
+        "balance": balance,
+        "in_flight": {}
+    }
+
+    channels[sid] = set()
+
+    for peer in PEERS:
+        node = peer.split(":")[0]
+        channels[sid].add(node)
+        snapshots[sid]["in_flight"][node] = []
+
+        data = {"id": sid, "from": NODE_ID}
+        queues[peer].put((data, "/marker"))
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -109,11 +141,24 @@ class Handler(BaseHTTPRequestHandler):
             key = self.path[4:]
             with lock:
                 return self.reply(200, {"versions": store.get(key, [])})
+
+        if self.path == "/balance":
+            with lock:
+                return self.reply(200, {"balance": balance})
+
+        if self.path.startswith("/snapshot/"):
+            sid = self.path[10:]
+            with lock:
+                if sid in snapshots:
+                    return self.reply(200, snapshots[sid])
+
+            return self.reply(404, {"error": "not found"})
+        
         self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
 
 
     def do_POST(self):
-        global clock
+        global clock, balance
         body=self.body()
 
         if self.path== "/say":
@@ -153,6 +198,52 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 save(body["key"], body["version"])
             return self.reply(200, {"status": "ok"})
+
+        if self.path == "/transfer":
+            peer = body["to"] + ":8000"
+            amount = body["amount"]
+            with lock:
+                balance -= amount
+                data = {
+                    "id": str(uuid.uuid4()),
+                    "from": NODE_ID,
+                    "amount": amount
+                }
+                queues[peer].put((data, "/money"))
+            return self.reply(200, {"status": "ok"})
+
+        if self.path == "/money":
+            with lock:
+                if body["id"] not in received_ids:
+                    received_ids.add(body["id"])
+                    sender = body["from"]
+                    amount = body["amount"]
+                    balance += amount
+
+                    for sid in channels:
+                        if sender in channels[sid]:
+                            snapshots[sid]["in_flight"][sender].append(amount)
+            return self.reply(200, {"status": "ok"})
+
+        if self.path == "/snapshot":
+            sid = str(uuid.uuid4())
+            with lock:
+                snapshot(sid)
+            return self.reply(200, {"id": sid})
+
+        if self.path == "/marker":
+            sid = body["id"]
+            sender = body["from"]
+            with lock:
+                if sid not in snapshots:
+                    snapshot(sid)
+                if sid in channels:
+                    channels[sid].discard(sender)
+
+                    if not channels[sid]:
+                        snapshots[sid]["done"] = True
+                        del channels[sid]
+            return self.reply(200, {"status": "ok"})
         
         self.reply(404, {"error": "not implemented"})
 
@@ -187,5 +278,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+for peer in PEERS:
+    threading.Thread(target=worker, args=(peer,), daemon=True).start()
 
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
