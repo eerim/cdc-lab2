@@ -14,6 +14,8 @@ messages=[]
 received_ids=set()
 lock=threading.Lock()
 vc = {NODE_ID: 0}
+seen = {}
+pending = []
 
 def send_message(peer, message):
     url = f"http://{peer}/receive"
@@ -30,6 +32,32 @@ def send_message(peer, message):
         except OSError:
             time.sleep(0.5)
 
+def can_deliver(message):
+    for node, count in message["seen"].items():
+        if seen.get(node, 0) < count:
+            return False
+    return True
+
+def process_pending():
+    global clock
+
+    while True:
+        for message in pending:
+            if can_deliver(message):
+                clock = max(clock, message["lamport"]) + 1
+
+                for node, value in message["vc"].items():
+                    vc[node] = max(vc.get(node, 0), value)
+
+                vc[NODE_ID] += 1
+
+                messages.append(message)
+                sender = message["from"]
+                seen[sender] = seen.get(sender, 0) + 1
+                pending.remove(message)
+                break
+        else:
+            break
 
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
@@ -65,11 +93,13 @@ class Handler(BaseHTTPRequestHandler):
                     "text": body["text"],
                     "from": NODE_ID,
                     "lamport": clock,
-                    "vc": vc.copy()
+                    "vc": vc.copy(),
+                    "seen": seen.copy()
                 }
 
                 messages.append(message)
                 received_ids.add(message["id"])
+                seen[NODE_ID]= seen.get(NODE_ID,0)+1
 
             for peer in PEERS:
                 threading.Thread(
@@ -82,17 +112,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/receive":
             with lock:
                 if body["id"] not in received_ids:
-                    clock = max(clock, body["lamport"]) + 1
-
-                    for node, value in body["vc"].items():
-                        vc[node] = max(vc.get(node, 0), value)
-                    vc[NODE_ID] += 1
-
-                    messages.append(body)
                     received_ids.add(body["id"])
+                    pending.append(body)
+                    process_pending()
+
             return self.reply(200, {"status": "ok"})
-        
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
 
     def do_PUT(self):
         self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
