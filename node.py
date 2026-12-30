@@ -13,6 +13,7 @@ clock=0
 messages=[]
 received_ids=set()
 lock=threading.Lock()
+vc = {NODE_ID: 0}
 
 def send_message(peer, message):
     url = f"http://{peer}/receive"
@@ -58,11 +59,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.path== "/say":
             with lock:
                 clock+=1
+                vc[NODE_ID] += 1
                 message={
                     "id": str(uuid.uuid4()),
                     "text": body["text"],
                     "from": NODE_ID,
-                    "lamport": clock
+                    "lamport": clock,
+                    "vc": vc.copy()
                 }
 
                 messages.append(message)
@@ -80,6 +83,11 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 if body["id"] not in received_ids:
                     clock = max(clock, body["lamport"]) + 1
+
+                    for node, value in body["vc"].items():
+                        vc[node] = max(vc.get(node, 0), value)
+                    vc[NODE_ID] += 1
+
                     messages.append(body)
                     received_ids.add(body["id"])
             return self.reply(200, {"status": "ok"})
